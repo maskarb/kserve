@@ -21,11 +21,9 @@ package llmisvc
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"slices"
 	"time"
 
-	"github.com/coreos/go-semver/semver"
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/protobuf/testing/protocmp"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -66,17 +64,6 @@ var istioGatewayControllerNames = []string{
 // IstioCACertificatePath is the path to the CA certificate used by Istio DestinationRules for TLS verification.
 // Default is the OpenShift service-ca path. Override via ISTIO_CA_CERTIFICATE_PATH environment variable.
 var IstioCACertificatePath = constants.GetEnvOrDefault("ISTIO_CA_CERTIFICATE_PATH", "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt")
-
-// SchedulerCertRotationMinVersionStr is the minimum scheduler (EPP) version that supports TLS
-// certificate rotation via --enable-cert-reload. Older versions must use InsecureSkipVerify=true.
-const SchedulerCertRotationMinVersionStr = "0.7.0"
-
-var schedulerCertRotationMinVersion = semver.New(SchedulerCertRotationMinVersionStr)
-
-// enableCertReloadRegexp matches all boolean-true pflag forms of --enable-cert-reload:
-// bare (--enable-cert-reload), or with =VALUE where VALUE is one of the boolean-true strings
-// accepted by pflag / strconv.ParseBool: 1, t, T, true, True, TRUE.
-var enableCertReloadRegexp = regexp.MustCompile(`^--enable-cert-reload(=(1|t|T|true|True|TRUE))?$`)
 
 func isIstioGatewayController(name string) bool {
 	return slices.Contains(istioGatewayControllerNames, name)
@@ -240,7 +227,7 @@ func (r *LLMISVCReconciler) expectedIstioDestinationRuleForScheduler(ctx context
 		dr.Spec.Host = hostname
 		dr.Spec.TrafficPolicy.OutlierDetection = newSchedulerOutlierDetection(schedulerFailOpen(llmSvc, pool))
 		if enableTLS {
-			dr.Spec.TrafficPolicy.Tls = newIstioTlsSettings(schedulerTlsRotationEnabled(llmSvc), hostname)
+			dr.Spec.TrafficPolicy.Tls = newIstioTlsSettings(hostname)
 		}
 	}
 
@@ -279,7 +266,9 @@ func (r *LLMISVCReconciler) expectedIstioDestinationRuleForShadowService(ctx con
 		return nil, fmt.Errorf("failed to get istio inference pool service: %w", err)
 	}
 
-	tlsSettings := newIstioTlsSettings(schedulerTlsRotationEnabled(llmSvc), "")
+	// The verified identity is the workload Service, filled in below once the shadow
+	// service confirms this DestinationRule is reconciled at all.
+	tlsSettings := newIstioTlsSettings("")
 
 	dr := &istioapi.DestinationRule{
 		ObjectMeta: metav1.ObjectMeta{
@@ -305,7 +294,10 @@ func (r *LLMISVCReconciler) expectedIstioDestinationRuleForShadowService(ctx con
 	if shadowSvc != nil {
 		hostname := network.GetServiceHostname(shadowSvc.GetName(), shadowSvc.GetNamespace())
 		dr.Spec.Host = hostname
-		dr.Spec.TrafficPolicy.Tls.Sni = network.GetServiceHostname(kmeta.ChildName(llmSvc.GetName(), "-kserve-workload-svc"), llmSvc.GetNamespace())
+		// Traffic is addressed to the shadow service but served by the workload pods, so
+		// the certificate to expect is the workload Service's.
+		withIstioTlsHostname(dr.Spec.GetTrafficPolicy().GetTls(),
+			network.GetServiceHostname(kmeta.ChildName(llmSvc.GetName(), "-kserve-workload-svc"), llmSvc.GetNamespace()))
 	}
 
 	log.FromContext(ctx).V(2).Info("Expected destination rule for workload shadow service", "destinationrule", dr)
@@ -316,17 +308,7 @@ func (r *LLMISVCReconciler) expectedIstioDestinationRuleForShadowService(ctx con
 func (r *LLMISVCReconciler) expectedIstioDestinationRuleForWorkload(ctx context.Context, llmSvc *v1alpha2.LLMInferenceService) *istioapi.DestinationRule {
 	hostname := network.GetServiceHostname(kmeta.ChildName(llmSvc.GetName(), "-kserve-workload-svc"), llmSvc.GetNamespace())
 
-	// Verification asserts the workload Service name, which every workload certificate
-	// carries (see collectDNSNames), so it does not depend on the pod having reloaded a
-	// reissued certificate.
-	//
-	// SNI only selects the certificate the upstream presents; SubjectAltNames is what
-	// Envoy verifies it against. Setting SNI explicitly also suppresses the SAN
-	// validation Istio would otherwise derive (setAutoSniAndAutoSanValidation only
-	// applies it when SNI is empty), so without this the proxy would accept any
-	// certificate the service CA signed, whatever its identity.
-	tlsSettings := newIstioTlsSettings(true, hostname)
-	tlsSettings.SubjectAltNames = []string{hostname}
+	tlsSettings := newIstioTlsSettings(hostname)
 
 	dr := &istioapi.DestinationRule{
 		ObjectMeta: metav1.ObjectMeta{
@@ -391,24 +373,39 @@ func semanticDestinationRuleIsEqual(expected *istioapi.DestinationRule, curr *is
 		equality.Semantic.DeepDerivative(expected.Annotations, curr.Annotations)
 }
 
-// newIstioTlsSettings builds a ClientTLSSettings for SIMPLE TLS mode. When rotationEnabled is
-// true, CA verification is configured against IstioCACertificatePath and InsecureSkipVerify is
-// false; when false, InsecureSkipVerify is true and CaCertificates is cleared so Prometheus does
-// not depend on a CA that will not be used.
+// newIstioTlsSettings builds a ClientTLSSettings for SIMPLE TLS mode that verifies the
+// upstream against hostname, which must be a DNS name on the workload certificate (see
+// collectDNSNames). The CA is IstioCACertificatePath, the projected service-CA bundle.
 //
-// sni is set on the returned settings; callers that derive the SNI after constructing the struct
-// can overwrite it directly on the returned pointer.
-func newIstioTlsSettings(rotationEnabled bool, sni string) *istionetworking.ClientTLSSettings {
+// hostname is set as both SNI and the single SubjectAltNames entry. SNI alone only selects
+// the certificate the upstream presents; Envoy verifies it against SubjectAltNames, and an
+// explicit SNI suppresses the SAN validation Istio would otherwise derive
+// (setAutoSniAndAutoSanValidation applies it only when SNI is empty). Without the SAN entry
+// the proxy accepts any certificate the service CA signed, whatever its identity.
+//
+// Verification asserts a Service name rather than a pod address, so it does not depend on
+// the upstream having reloaded a reissued certificate.
+//
+// Callers that derive the hostname after constructing the struct can set Sni and
+// SubjectAltNames on the returned pointer; use withIstioTlsHostname to keep them in step.
+func newIstioTlsSettings(hostname string) *istionetworking.ClientTLSSettings {
 	settings := &istionetworking.ClientTLSSettings{
-		Mode:               istionetworking.ClientTLSSettings_SIMPLE,
-		CaCertificates:     IstioCACertificatePath,
-		InsecureSkipVerify: &wrapperspb.BoolValue{Value: !rotationEnabled},
-		Sni:                sni,
+		Mode:           istionetworking.ClientTLSSettings_SIMPLE,
+		CaCertificates: IstioCACertificatePath,
 	}
-	if settings.GetInsecureSkipVerify().GetValue() {
-		settings.CaCertificates = ""
-	}
+	withIstioTlsHostname(settings, hostname)
 	return settings
+}
+
+// withIstioTlsHostname points settings at hostname, keeping SNI and the verified identity
+// in step. An empty hostname leaves both unset, which is only correct for settings the
+// caller fills in later or discards.
+func withIstioTlsHostname(settings *istionetworking.ClientTLSSettings, hostname string) {
+	if hostname == "" {
+		return
+	}
+	settings.Sni = hostname
+	settings.SubjectAltNames = []string{hostname}
 }
 
 // newSchedulerOutlierDetection returns the outlier detection policy applied to the
@@ -447,57 +444,4 @@ func newSchedulerOutlierDetection(failOpen bool) *istionetworking.OutlierDetecti
 		SplitExternalLocalOriginErrors: true,
 		MaxEjectionPercent:             maxEjectionPercent,
 	}
-}
-
-// schedulerTlsRotationEnabled returns true when the scheduler spec indicates cert-rotation support:
-// the scheduler's annotations carry app.kubernetes.io/version >= schedulerCertRotationMinVersion
-// AND the main container command includes --enable-cert-reload in any boolean-true pflag form.
-// Both conditions must hold.
-//
-// Reading from llmSvc.Spec (rather than the running Deployment) is correct because the config
-// merge process sets both the version annotation and the --enable-cert-reload flag directly in
-// the spec before this function is called, making the spec the authoritative source and avoiding
-// a dependency on a Deployment that may not yet exist.
-//
-// Returns false when the scheduler spec is absent, the version annotation is missing or below
-// the minimum, or the flag is absent — the safe fallback of InsecureSkipVerify=true.
-func schedulerTlsRotationEnabled(llmSvc *v1alpha2.LLMInferenceService) bool {
-	if llmSvc.Spec.Router == nil || llmSvc.Spec.Router.Scheduler == nil {
-		// No scheduler configured: default to rotation enabled so that any future
-		// caller gets the stricter TLS setting, consistent with FIPS environments.
-		return true
-	}
-
-	scheduler := llmSvc.Spec.Router.Scheduler
-
-	versionStr, ok := scheduler.Annotations["app.kubernetes.io/version"]
-	if !ok || versionStr == "" {
-		return false
-	}
-
-	v, err := semver.NewVersion(versionStr)
-	if err != nil {
-		return false
-	}
-
-	if v.Compare(*schedulerCertRotationMinVersion) < 0 {
-		return false
-	}
-
-	if scheduler.Template == nil {
-		// No managed scheduler template (e.g. external InferencePool ref): default to rotation
-		// enabled for the stricter FIPS-safe posture.
-		return true
-	}
-
-	container := utils.GetContainerWithName(scheduler.Template, "main")
-	if container == nil {
-		return false
-	}
-	for _, cmdEntry := range container.Command {
-		if enableCertReloadRegexp.MatchString(cmdEntry) {
-			return true
-		}
-	}
-	return false
 }

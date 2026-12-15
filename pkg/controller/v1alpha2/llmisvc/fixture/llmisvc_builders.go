@@ -621,7 +621,6 @@ func WithSchedulerReplicas(replicas int32) LLMInferenceServiceOption {
 }
 
 // WithSchedulerVersion sets app.kubernetes.io/version in the scheduler's annotations.
-// It is typically paired with WithSchedulerCommand to exercise both gates of schedulerTlsRotationEnabled.
 func WithSchedulerVersion(version string) LLMInferenceServiceOption {
 	return func(llmSvc *v1alpha2.LLMInferenceService) {
 		ensureSchedulerSpec(&llmSvc.Spec)
@@ -633,8 +632,7 @@ func WithSchedulerVersion(version string) LLMInferenceServiceOption {
 }
 
 // WithSchedulerCommand sets the command on the main container of the scheduler Template.
-// Passing no arguments leaves Template nil, which triggers the FIPS-safe fallback in
-// schedulerTlsRotationEnabled (rotation enabled when version gate passes but no template).
+// Passing no arguments leaves Template nil.
 func WithSchedulerCommand(cmd ...string) LLMInferenceServiceOption {
 	return func(llmSvc *v1alpha2.LLMInferenceService) {
 		ensureSchedulerSpec(&llmSvc.Spec)
